@@ -450,6 +450,10 @@ run_tool(Name, Args, Ctx) ->
             ReplyTo = maps:get(reply_to, Ctx),
             RequestId = maps:get(request_id, Ctx),
             Pid = spawn(fun() ->
+                case maps:get(observation_id, Ctx, undefined) of
+                    undefined -> ok;
+                    ObservationId -> put(barrel_mcp_observation_id, ObservationId)
+                end,
                 run_tool_worker(Name, Args, Ctx, Handler, ReplyTo, RequestId)
             end),
             {ok, Pid};
@@ -555,16 +559,9 @@ invoke_tool_handler(
             end,
         deliver_tool_result(Result, Handler, ReplyTo, RequestId)
     catch
-        Class:Reason:Stack ->
-            %% Log the full exception (with stack) server-side and
-            %% surface only an opaque request-scoped reference to the
-            %% client. The wire layer renders a generic "Internal tool
-            %% error" text; operators cross-reference using the id.
-            logger:error(
-                "Tool handler crashed: ~p:~p ~p (request_id=~p, "
-                "module=~p, function=~p)",
-                [Class, Reason, Stack, RequestId, M, F]
-            ),
+        _Class:_Reason:_Stack ->
+            %% The handler exception may contain arbitrary input or secrets.
+            logger:error("MCP_BEAM_SDK tool_handler_crashed"),
             ReplyTo ! {tool_failed, RequestId, internal_error}
     end.
 
@@ -632,11 +629,8 @@ deliver_structured(Data, Content, Meta, Handler, ReplyTo, RequestId) ->
 
 %% The fault is in the server's tool, so the details go to its log and
 %% the client is told only that the output was refused.
-output_invalid(Why, #{module := M, function := F}, ReplyTo, RequestId) ->
-    logger:warning(
-        "Tool output refused by its output schema: ~p (request_id=~p, module=~p, function=~p)",
-        [Why, RequestId, M, F]
-    ),
+output_invalid(_Why, _Handler, ReplyTo, RequestId) ->
+    logger:warning("MCP_BEAM_SDK tool_output_invalid"),
     ReplyTo ! {tool_output_invalid, RequestId}.
 
 checks_output(#{output_validator := _}) -> true;
