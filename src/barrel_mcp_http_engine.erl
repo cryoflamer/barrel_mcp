@@ -1076,11 +1076,18 @@ handle_async_tool_call(
                         SessionId, RequestId, ToolRef, WorkerPid, Self
                     )
             end,
+            Inline = Relay =:= undefined andalso Hosted =:= undefined,
             Outcome0 =
-                case Relay of
-                    undefined ->
+                case {Inline, Relay} of
+                    {true, undefined} ->
+                        Outcome1 = collect_tool_outcome(
+                            RequestId, progress_deadline(Timeout), OnProgress,
+                            cancels_on_disconnect(Reply)
+                        ),
+                        complete_inline_wait(SessionId, RequestId, Outcome1);
+                    {false, undefined} ->
                         wait_for_tool(RequestId, Timeout, OnProgress, cancels_on_disconnect(Reply));
-                    _ ->
+                    {false, _} ->
                         wait_inline_or_escalate(
                             Relay, WorkerPid, RequestId, {ToolName, ToolRef}, Reply, OnProgress
                         )
@@ -1091,9 +1098,9 @@ handle_async_tool_call(
                 RequestCtx,
                 WindowEnd
             ),
-            case SessionId of
-                undefined -> ok;
-                _ -> ok = barrel_mcp_session:clear_in_flight(SessionId, RequestId)
+            case Inline of
+                true -> ok;
+                false -> clear_tool_wait(SessionId, RequestId)
             end,
             case Streaming of
                 true ->
@@ -1444,6 +1451,30 @@ log_notification(Params) ->
         <<"method">> => <<"notifications/message">>,
         <<"params">> => Params
     }.
+
+%% For ordinary inline calls, the session server serializes cancellation
+%% and removal of the in-flight entry. A cancellation (including session
+%% purge) processed first sends its notification before the clear reply.
+%% Erlang signal ordering makes that notification available to the waiter.
+%% Once clear wins, a later cancel finds no in-flight call. No grace timer
+%% is needed. Task handoff and hosted-task paths retain their existing wait.
+complete_inline_wait(SessionId, RequestId, Outcome) ->
+    ok = clear_tool_wait(SessionId, RequestId),
+    case Outcome of
+        cancelled -> cancelled;
+        disconnected -> disconnected;
+        timeout -> timeout;
+        _ ->
+            receive
+                {cancelled, RequestId} -> cancelled
+            after 0 -> Outcome
+            end
+    end.
+
+clear_tool_wait(undefined, _RequestId) ->
+    ok;
+clear_tool_wait(SessionId, RequestId) ->
+    barrel_mcp_session:clear_in_flight(SessionId, RequestId).
 
 %% `OnEmit' takes each request-scoped notification envelope. Legacy
 %% passes a sink: it delivers them on the session channel instead.
