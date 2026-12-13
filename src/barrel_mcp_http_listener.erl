@@ -221,7 +221,7 @@ listener_loop(Parent, LSock, Transport, Counter, Spawn, Acceptors, Requests) ->
                     shutdown ->
                         maps:remove(Pid, Acceptors);
                     _ ->
-                        logger:warning("mcp http acceptor exited: ~p; replacing", [Reason]),
+                        logger:warning("MCP_BEAM_SDK acceptor_replaced"),
                         %% A replacement that dies at once must not spin.
                         timer:sleep(?ACCEPT_ERROR_BACKOFF),
                         (maps:remove(Pid, Acceptors))#{Spawn() => true}
@@ -444,11 +444,23 @@ serve_opts(EngineConfig, Limits) ->
 %% Runs in the process the wire library spawned for this request.
 handler(Proto, EngineConfig, Limits) ->
     fun(Conn, StreamId, Method, Path, Headers) ->
+        Config = case maps:get(observer, EngineConfig, undefined) of
+            Observer when is_function(Observer, 1) ->
+                Id = binary:encode_hex(crypto:strong_rand_bytes(8), lowercase),
+                C = EngineConfig#{observation_id => Id},
+                early_event(C, {http_ingress, Proto}),
+                C;
+            _ -> EngineConfig
+        end,
         case attach(Proto, Conn, StreamId) of
-            ok -> admit(Proto, Conn, StreamId, Method, Path, Headers, EngineConfig, Limits);
-            {error, _Gone} -> ok
+            ok -> admit(Proto, Conn, StreamId, Method, Path, Headers, Config, Limits);
+            {error, _Gone} -> early_event(Config, {http_early_end, attach_failed, 0})
         end
     end.
+
+early_event(#{observer := Observer, observation_id := Id}, Event) when is_function(Observer, 1) ->
+    try Observer({Id, Event}) of _ -> ok catch _:_ -> ok end;
+early_event(_, _) -> ok.
 
 %% h2 delivers a stream's frames only to a registered handler.
 attach(h1, _Conn, _StreamId) ->
@@ -465,6 +477,7 @@ admit(Proto, Conn, StreamId, Method, Path, Headers, EngineConfig, Limits) ->
     case atomics:add_get(Requests, 1, 1) > Max of
         true ->
             atomics:sub(Requests, 1, 1),
+            early_event(EngineConfig, {http_early_end, overloaded, 503}),
             answer(
                 Proto, Conn, StreamId, 503, [{<<"retry-after">>, <<"1">>}], <<"Server overloaded">>
             );
@@ -485,11 +498,13 @@ serve_request(Proto, Conn, StreamId, Method, Path, Headers, EngineConfig, Limits
             ),
             relay_until_done(Proto, Conn, StreamId, Engine, MRef);
         {error, body_too_large} ->
+            early_event(EngineConfig, {http_early_end, body_too_large, 413}),
             answer(Proto, Conn, StreamId, 413, [], <<"Request body too large">>);
         {error, timeout} ->
+            early_event(EngineConfig, {http_early_end, body_timeout, 408}),
             answer(Proto, Conn, StreamId, 408, [], <<"Request body timeout">>);
         {error, closed} ->
-            ok
+            early_event(EngineConfig, {http_early_end, body_closed, 0})
     end.
 
 %% Forward what the library says about the stream as the engine's
@@ -526,7 +541,7 @@ spawn_engine(Proto, Conn, StreamId, Method, Path, Headers, Body, Responder, Engi
                     Method, Path, Headers, Body, Responder, EngineConfig
                 )
             catch
-                Class:Reason:Stack ->
+                Class:Reason:_Stack ->
                     %% A connection that went away mid-handler is not a
                     %% crash: the exit is the listener's shutdown or the
                     %% connection statem already gone.
@@ -541,10 +556,7 @@ spawn_engine(Proto, Conn, StreamId, Method, Path, Headers, Body, Responder, Engi
                             {exit, {normal, {gen_statem, call, _}}} ->
                                 ok;
                             _ ->
-                                logger:error(
-                                    "mcp http handler crash: ~p:~p~n~p",
-                                    [Class, Reason, Stack]
-                                )
+                                logger:error("MCP_BEAM_SDK http_handler_crashed")
                         end,
                     answer(Proto, Conn, StreamId, 500, [], <<"Internal Server Error">>)
             end
