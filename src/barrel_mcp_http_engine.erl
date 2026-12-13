@@ -136,6 +136,85 @@
     config()
 ) -> ok.
 handle(Method, RawPath, Headers, Body, Responder, Config) ->
+    case maps:get(observer, Config, undefined) of
+        Observer when is_function(Observer, 1) ->
+            Id = maps:get(observation_id, Config, binary:encode_hex(crypto:strong_rand_bytes(8), lowercase)),
+            C = Config#{observation_id => Id},
+            observe(C, {http_start, http_method(Method)}),
+            try handle_request(Method, RawPath, Headers, Body, observed_responder(Responder, C), C) of
+                Result -> observe(C, {http_end, completed}), Result
+            catch
+                Class:Reason:Stack ->
+                    observe(C, {http_end, exception}),
+                    erlang:raise(Class, Reason, Stack)
+            end;
+        _ ->
+            handle_request(Method, RawPath, Headers, Body, Responder, Config)
+    end.
+
+%% Optional, synchronous, best-effort observation of fixed event values only.
+%% No request/response content, headers, URI or session identifier is emitted.
+observe(#{observer := Observer, observation_id := Id}, Event) when is_function(Observer, 1) ->
+    try Observer({Id, Event}) of _ -> ok catch _:_ -> ok end;
+observe(_, _) -> ok.
+
+%% Observe only bounded structural facts, never JSON-RPC IDs or content.
+observe_result(Config, Result) ->
+    case Result of
+        #{<<"error">> := #{<<"code">> := Code}} when is_integer(Code), abs(Code) < 100000 ->
+            observe(Config, {mcp_result, error, Code});
+        #{<<"result">> := Value} when is_map(Value) ->
+            observe(Config, {mcp_result, ok, 0}),
+            case Value of
+                #{<<"tools">> := Tools} when is_list(Tools) ->
+                    observe(Config, {mcp_catalog, length(Tools), maps:is_key(<<"nextCursor">>, Value)});
+                #{<<"supportedVersions">> := Versions, <<"capabilities">> := Caps}
+                  when is_list(Versions), is_map(Caps) ->
+                    observe(Config, {mcp_discovery, length(Versions), maps:is_key(<<"tools">>, Caps)});
+                #{<<"protocolVersion">> := Version} ->
+                    observe(Config, {mcp_negotiated, safe_version(Version)});
+                _ -> ok
+            end;
+        _ -> ok
+    end.
+
+safe_version(<<"2024-11-05">>) -> <<"2024-11-05">>;
+safe_version(<<"2025-03-26">>) -> <<"2025-03-26">>;
+safe_version(<<"2025-06-18">>) -> <<"2025-06-18">>;
+safe_version(<<"2025-11-25">>) -> <<"2025-11-25">>;
+safe_version(<<"2026-07-28">>) -> <<"2026-07-28">>;
+safe_version(undefined) -> <<"absent">>;
+safe_version(_) -> <<"other">>.
+
+http_method(<<"POST">>) -> post;
+http_method(<<"GET">>) -> get;
+http_method(<<"DELETE">>) -> delete;
+http_method(<<"OPTIONS">>) -> options;
+http_method(_) -> other.
+
+mcp_method(<<"initialize">>) -> initialize;
+mcp_method(<<"notifications/initialized">>) -> initialized;
+mcp_method(<<"tools/list">>) -> tools_list;
+mcp_method(<<"tools/call">>) -> tools_call;
+mcp_method(<<"ping">>) -> ping;
+mcp_method(<<"server/discover">>) -> discover;
+mcp_method(_) -> other.
+
+observed_responder(#{reply := Reply, stream_start := Start} = Responder, Config) ->
+    Responder#{
+        reply := fun(Status, Headers, Body) ->
+            Result = Reply(Status, Headers, Body),
+            observe(Config, {http_status, Status, fixed}),
+            Result
+        end,
+        stream_start := fun(Status, Headers) ->
+            Result = Start(Status, Headers),
+            observe(Config, {http_status, Status, stream}),
+            Result
+        end
+    }.
+
+handle_request(Method, RawPath, Headers, Body, Responder, Config) ->
     Path = strip_query(RawPath),
     %% The protected-resource-metadata document is served before
     %% Origin validation, matching the old standalone handler.
@@ -388,6 +467,7 @@ with_auth_elements(Batch, AuthInfo) ->
 %% lookup, so a modern request never touches the session machinery and
 %% every legacy request takes exactly the path it did before.
 stream_post_request(Headers, Responder, Config, SessionEnabled, Request, AuthInfo) ->
+    observe(Config, {mcp_request, mcp_method(maps:get(<<"method">>, Request, undefined))}),
     case is_jsonrpc_response(Request) of
         true ->
             %% Only legacy clients send responses: modern servers never
@@ -401,7 +481,10 @@ stream_post_request(Headers, Responder, Config, SessionEnabled, Request, AuthInf
             %% inside the protocol core has to see the same evidence.
             Transport = negotiated_version(Headers, session_header(Headers)),
             Extra = #{transport_version => Transport},
-            case barrel_mcp_ctx:era(barrel_mcp_ctx:from_request(Request, Extra)) of
+            Ctx = barrel_mcp_ctx:from_request(Request, Extra),
+            Era = barrel_mcp_ctx:era(Ctx),
+            observe(Config, {mcp_protocol, Era, safe_version(barrel_mcp_ctx:protocol_version(Ctx))}),
+            case Era of
                 modern ->
                     handle_modern_request(
                         Headers,
@@ -550,6 +633,7 @@ dispatch_modern_request(Headers, Responder, Config, Request, AuthInfo, Transport
                 AuthInfo
             );
         Result ->
+            observe_result(Config, Result),
             case wants_sse_response(Headers) of
                 true ->
                     stream_sse_response(Headers, Responder, Config, undefined, Result);
@@ -823,6 +907,7 @@ handle_dispatch(Headers, Responder, Config, SessionId, Request, AuthInfo) ->
                         AuthInfo
                     );
                 Result ->
+                    observe_result(Config, Result),
                     _ = maybe_capture_initialize_version(SessionId, Method, Result),
                     case wants_sse_response(Headers) of
                         true ->
@@ -865,7 +950,14 @@ handle_async_tool_call(
     AuthInfo
 ) ->
     RequestId = maps:get(request_id, AsyncPlan),
-    Spawn = maps:get(spawn, AsyncPlan),
+    Spawn0 = maps:get(spawn, AsyncPlan),
+    Spawn = case maps:get(observation_id, Config, undefined) of
+        undefined -> Spawn0;
+        Id -> fun(Ctx) ->
+            observe(Config, {tool_dispatch, started}),
+            Spawn0(Ctx#{observation_id => Id})
+        end
+    end,
     Timeout = maps:get(timeout, AsyncPlan),
     %% What the reply needs: the session to echo (legacy only) and the
     %% request context that decorates a modern result.
@@ -1055,8 +1147,8 @@ cancels_on_disconnect(_Reply) ->
 %% The handler named a task its application hosts. Without a provider
 %% the call could not take a task at all, and the handler should have
 %% checked `barrel_mcp:task_allowed/1'.
-settle_hosted({hosted_task, TaskId}, undefined, _Ctx, _WindowEnd) ->
-    logger:warning("Tool returned task ~p to a call that cannot take one", [TaskId]),
+settle_hosted({hosted_task, _TaskId}, undefined, _Ctx, _WindowEnd) ->
+    logger:warning("MCP_BEAM_SDK task_not_allowed"),
     {failed, task_not_allowed};
 settle_hosted({hosted_task, TaskId}, Mod, Ctx, WindowEnd) ->
     barrel_mcp_task_provider:call_outcome(
@@ -1581,11 +1673,16 @@ lookup_session(Headers, Config, true, Method, AuthInfo) ->
             _ = barrel_mcp_session:set_principal(SessionId, principal_of(AuthInfo)),
             BufMax = maps:get(sse_buffer_size, Config, 256),
             _ = barrel_mcp_session:set_sse_buffer_max(SessionId, BufMax),
+            observe(Config, {session, created}),
             {ok, SessionId};
         {_, undefined} ->
+            observe(Config, {session, missing}),
             {error, missing_session_id};
         {_, SessionId} ->
-            owned_session(SessionId, AuthInfo, Config)
+            case owned_session(SessionId, AuthInfo, Config) of
+                {ok, _} = Ok -> observe(Config, {session, resolved}), Ok;
+                {error, unknown_session} = Error -> observe(Config, {session, unknown}), Error
+            end
     end.
 
 %% A session belongs to the principal that initialized it, on a
@@ -1835,6 +1932,7 @@ stream_delete_authed(Headers, Responder, Config, AuthInfo) ->
             case owned_session(SessionId, AuthInfo, Config) of
                 {ok, _} ->
                     barrel_mcp_session:delete(SessionId),
+                    observe(Config, {session, deleted}),
                     reply(Responder, 204, cors_headers(Headers, Config, #{}), <<>>);
                 {error, unknown_session} ->
                     reply(
