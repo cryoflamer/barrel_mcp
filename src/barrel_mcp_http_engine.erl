@@ -2703,3 +2703,51 @@ strip_query(Path) ->
 to_bin(B) when is_binary(B) -> B;
 to_bin(L) when is_list(L) -> iolist_to_binary(L);
 to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+inline_completion_order_test_() ->
+    {setup,
+        fun() ->
+            {ok, _} = application:ensure_all_started(barrel_mcp),
+            ok
+        end,
+        fun(_) -> ok end,
+        fun(_) ->
+            [?_test(inline_completion_order(cancel_first)),
+             ?_test(inline_completion_order(clear_first)),
+             ?_test(inline_completion_order(purge_first)),
+             ?_assertEqual({result, ok, #{}},
+                 complete_inline_wait(undefined, 1, {result, ok, #{}}))]
+        end}.
+
+inline_completion_order(Order) ->
+    {ok, Session} = barrel_mcp_session:create(#{}),
+    Request = 17,
+    Outcome = {result, ok, #{}},
+    Worker = spawn(fun() -> receive stop -> ok end end),
+    try
+        ok = barrel_mcp_session:record_in_flight(
+            Session, Request, <<"test">>, Worker, self()),
+        case Order of
+            cancel_first ->
+                ok = barrel_mcp_session:cancel_in_flight(Session, Request),
+                ?assertEqual(cancelled, complete_inline_wait(Session, Request, Outcome));
+            clear_first ->
+                ?assertEqual(Outcome, complete_inline_wait(Session, Request, Outcome)),
+                ok = barrel_mcp_session:cancel_in_flight(Session, Request),
+                receive
+                    {cancelled, Request} -> error(late_cancellation)
+                after 0 -> ok
+                end;
+            purge_first ->
+                ok = barrel_mcp_session:delete(Session),
+                ?assertEqual(cancelled, complete_inline_wait(Session, Request, Outcome))
+        end
+    after
+        Worker ! stop,
+        barrel_mcp_session:delete(Session)
+    end.
+
+-endif.
