@@ -188,7 +188,7 @@ start_listener(Opts, Loopback, AllowedOrigins, AuthConfig0, SessionEnabled) ->
         )
     },
     EngineConfig = maps:merge(
-        maps:merge(EngineConfig0, legacy_sse_routes(Opts)), maps:with([scope], Opts)
+        maps:merge(EngineConfig0, legacy_sse_routes(Opts)), maps:with([scope, observer], Opts)
     ),
     ListenOpts = maps:merge(
         #{port => Port, ip => Ip, ssl => normalize_ssl(Opts)},
