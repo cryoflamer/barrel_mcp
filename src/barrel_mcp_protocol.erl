@@ -826,12 +826,8 @@ seal_input_required(Requests, State, Method, Params, Ctx, RequestId) ->
             end
     end.
 
-mrtr_unavailable(RequestId, Why) ->
-    logger:error(
-        "Tool returned {input_required, _, _} but it cannot be served: ~s "
-        "(request_id=~p)",
-        [Why, RequestId]
-    ),
+mrtr_unavailable(RequestId, _Why) ->
+    logger:error("MCP_BEAM_SDK mrtr_unavailable"),
     error_response(
         RequestId,
         ?JSONRPC_INTERNAL_ERROR,
@@ -1448,11 +1444,8 @@ request_params(Request) when is_map(Request) ->
         Params -> Params
     end.
 
-log_bad_request_state(Id, Reason) ->
-    logger:warning(
-        "Rejected MRTR requestState: ~p (request_id=~p)",
-        [Reason, Id]
-    ).
+log_bad_request_state(_Id, _Reason) ->
+    logger:warning("MCP_BEAM_SDK request_state_rejected").
 
 %%====================================================================
 %% Request Handlers
@@ -2030,11 +2023,8 @@ drive_hosted_task(Plan, Mod, Timeout, AuthInfo, OnSpawn) ->
 
 %% A task the client cannot follow is no answer: the handler should have
 %% checked `barrel_mcp:task_allowed/1'.
-inline_only({hosted_task, TaskId}, Plan) ->
-    logger:warning(
-        "Tool ~p returned task ~p to a call that cannot take one",
-        [maps:get(tool_name, Plan, undefined), TaskId]
-    ),
+inline_only({hosted_task, _TaskId}, Plan) ->
+    logger:warning("MCP_BEAM_SDK task_not_allowed"),
     success_response(
         maps:get(request_id, Plan),
         barrel_mcp_tool_result:failure(task_not_allowed)
@@ -2430,11 +2420,8 @@ add_resource_uri(Uri, Block) when is_map(Block) ->
 %% can carry internal paths, argument values or secret-bearing terms.
 %% The wire layer returns a generic message; operators cross-reference
 %% via the request id. Mirrors the tool path in barrel_mcp_registry.
-log_handler_crash(Kind, Name, Id, Crash) ->
-    logger:error(
-        "~p handler crashed: ~p (request_id=~p, name=~p)",
-        [Kind, Crash, Id, Name]
-    ).
+log_handler_crash(_Kind, _Name, _Id, _Crash) ->
+    logger:error("MCP_BEAM_SDK handler_crashed").
 
 maybe_advertise_completions(Caps, Ctx) ->
     case barrel_mcp_registry:entries(completion, barrel_mcp_ctx:scope(Ctx)) of
